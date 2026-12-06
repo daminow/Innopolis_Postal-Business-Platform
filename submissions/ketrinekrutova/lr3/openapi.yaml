@@ -1,0 +1,519 @@
+openapi: "3.0.3"
+info:
+  title: "API управления возвратами"
+  version: "1.0.0"
+  description: "Учебный контракт. Все эксплуатационные числа являются учебными допущениями. Мажорная версия указана в пути. Необязательные поля ответа могут добавляться в /v1, клиенты игнорируют незнакомые поля. Несовместимые изменения публикуются по /v2. Ошибки содержат машинный код, сообщение и действие. Ответы содержат Cache-Control: no-store."
+servers: [{"url":"https://returns.example.com"}]
+security: [{"KeyId":[],"Signature":[]}]
+paths:
+  /v1/returns:
+    post:
+      operationId: "createReturn"
+      summary: "Создать возврат"
+      description: "Требуется returns:create. Шлюз привязывает ключ подписи к client_id и разрешённым субаккаунтам. Сервис проверяет журнал команд по клиенту, сервисной записи, методу, пути и Idempotency-Key. При совпадении сначала проверяется текущая видимость связанной заявки, затем хэш тела. Для нового запроса исходное РПО ищется в реестре по (source_rpo_id, client_id, subaccount_id IN allowed). Чужое или отсутствующее РПО даёт 404. Заявка наследует владельца и субаккаунт РПО. В одной транзакции сохраняются заявка в Verify, задание и запись идемпотентности. Повтор принятой команды с прежним телом даёт 200 и текущую заявку. Изменённое тело даёт 409 KEY_REUSED."
+      parameters: [{"$ref":"#/components/parameters/Timestamp"},{"$ref":"#/components/parameters/Nonce"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: "object"
+              additionalProperties: false
+              required: ["source_rpo_id","reason_code"]
+              properties:
+                source_rpo_id:
+                  type: "string"
+                  pattern: "^[A-Za-z0-9_-]+$"
+                reason_code:
+                  type: "string"
+                  enum: ["buyer_request","damaged","other"]
+      responses:
+        "200":
+          description: "Повтор принятого запроса, текущее состояние."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Return"
+        "202":
+          description: "Заявка зарегистрирована. Ответ содержит снимок на момент записи в состоянии Verify."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+            Location:
+              description: "Путь к ресурсу возврата."
+              required: true
+              schema:
+                type: "string"
+                minLength: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Return"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "401":
+          $ref: "#/components/responses/Error401"
+        "403":
+          $ref: "#/components/responses/Error403"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "409":
+          $ref: "#/components/responses/Error409createReturn"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "500":
+          $ref: "#/components/responses/Error500"
+        "502":
+          $ref: "#/components/responses/Error502"
+        "503":
+          $ref: "#/components/responses/Error503"
+  "/v1/returns/{return_id}":
+    parameters: [{"$ref":"#/components/parameters/ReturnId"}]
+    get:
+      operationId: "getReturn"
+      summary: "Получить возврат"
+      description: "Требуется returns:read. Чтение без тела, побочных эффектов и ключа идемпотентности. Каждый повтор видит актуальный локальный снимок. Сервис читает заявку по (return_id, client_id, subaccount_id IN allowed) из БД возвратов. Нет объекта в области доступа — 404."
+      parameters: [{"$ref":"#/components/parameters/Timestamp"},{"$ref":"#/components/parameters/Nonce"}]
+      responses:
+        "200":
+          description: "Текущее состояние возврата."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Return"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "401":
+          $ref: "#/components/responses/Error401"
+        "403":
+          $ref: "#/components/responses/Error403"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "500":
+          $ref: "#/components/responses/Error500"
+  "/v1/returns/{return_id}/cancellation":
+    parameters: [{"$ref":"#/components/parameters/ReturnId"}]
+    post:
+      operationId: "requestCancellation"
+      summary: "Запросить отмену"
+      description: "Требуется returns:cancel. Сервис в транзакции выбирает и блокирует заявку по (return_id, client_id, subaccount_id IN allowed). Чужая или отсутствующая заявка даёт 404. Журнал команд проверяется по клиенту, сервисной записи, методу, пути и Idempotency-Key. Повтор ключа с изменённым телом даёт 409 KEY_REUSED. Повтор принятой команды возвращает 200 с текущим состоянием. Если намерение уже зарегистрировано, новый ключ связывается с ним в журнале без нового задания и тоже даёт 200. Новое намерение разрешено в AwaitAccept. Без принятого намерения состояния DebitPending и Completed дают 409 TOO_LATE_TO_CANCEL, прочие неподходящие состояния дают 409 INVALID_STATE. Почтовая сеть разрешает гонку отмены и приёма. Подтверждённая отмена переводит в ReleasePending, подтверждённый приём в DebitPending."
+      parameters: [{"$ref":"#/components/parameters/Timestamp"},{"$ref":"#/components/parameters/Nonce"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: "object"
+              additionalProperties: false
+      responses:
+        "200":
+          description: "Запрос отмены уже зарегистрирован."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Return"
+        "202":
+          description: "Запрос отмены зарегистрирован. Ответ содержит снимок на момент записи со статусом отмены requested."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+            Location:
+              description: "Путь к ресурсу возврата."
+              required: true
+              schema:
+                type: "string"
+                minLength: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Return"
+        "400":
+          $ref: "#/components/responses/Error400"
+        "401":
+          $ref: "#/components/responses/Error401"
+        "403":
+          $ref: "#/components/responses/Error403"
+        "404":
+          $ref: "#/components/responses/Error404"
+        "409":
+          $ref: "#/components/responses/Error409requestCancellation"
+        "429":
+          $ref: "#/components/responses/Error429"
+        "500":
+          $ref: "#/components/responses/Error500"
+components:
+  securitySchemes:
+    KeyId:
+      type: "apiKey"
+      in: "header"
+      name: "X-Key-Id"
+    Signature:
+      type: "apiKey"
+      in: "header"
+      name: "X-Signature"
+      description: "HMAC-SHA256 в lowercase hex. Алгоритм подписи описан в docs/integration.md."
+  headers:
+    NoStore:
+      description: "Ответ нельзя сохранять в кэше."
+      required: true
+      schema:
+        type: "string"
+        enum: ["no-store"]
+  parameters:
+    Timestamp:
+      name: "X-Timestamp"
+      in: "header"
+      required: true
+      description: "Unix-время в секундах."
+      schema:
+        type: "integer"
+        minimum: 0
+    Nonce:
+      name: "X-Nonce"
+      in: "header"
+      required: true
+      description: "Новый UUID для каждой отправки, включая повторы."
+      schema:
+        type: "string"
+        format: "uuid"
+    IdempotencyKey:
+      name: "Idempotency-Key"
+      in: "header"
+      required: true
+      description: "Постоянный UUID логической команды. Повтор передаёт тот же ключ и исходные байты тела."
+      schema:
+        type: "string"
+        format: "uuid"
+    ReturnId:
+      name: "return_id"
+      in: "path"
+      required: true
+      description: "Идентификатор возврата."
+      schema:
+        type: "string"
+        pattern: "^[A-Za-z0-9_-]+$"
+  schemas:
+    Return:
+      type: "object"
+      required: ["return_id","source_rpo_id","state","cancellation_status"]
+      properties:
+        return_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]+$"
+        source_rpo_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]+$"
+        state:
+          type: "string"
+          enum: ["Verify","HoldPending","CreatePending","AwaitAccept","DebitPending","ReleasePending","ManualReview","Completed","Rejected","Cancelled","Expired"]
+        cancellation_status:
+          type: "string"
+          enum: ["none","requested","confirmed","refused"]
+        reverse_rpo_id:
+          type: "string"
+          pattern: "^[A-Za-z0-9_-]+$"
+        rejection_code:
+          type: "string"
+          enum: ["RETURN_NOT_ELIGIBLE","INSUFFICIENT_FUNDS"]
+        updated_at:
+          type: "string"
+          format: "date-time"
+      description: "reverse_rpo_id появляется после подтверждения создания встречного РПО. rejection_code указывает причину Rejected. confirmed означает подтверждение отмены сетью. Снятие удержания подтверждается состоянием Cancelled. Completed означает, что списание и применимая корректировка по весу подтверждены."
+  responses:
+    Error400:
+      description: "INVALID_REQUEST"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["INVALID_REQUEST"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            INVALID_REQUEST:
+              value:
+                code: "INVALID_REQUEST"
+                message: "Ошибка INVALID_REQUEST."
+                action: "Исправьте формат запроса."
+    Error401:
+      description: "AUTH_INVALID"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+        WWW-Authenticate:
+          description: "Схема аутентификации для API возвратов."
+          required: true
+          schema:
+            type: "string"
+            enum: ['HMAC realm="returns"']
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["AUTH_INVALID"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            AUTH_INVALID:
+              value:
+                code: "AUTH_INVALID"
+                message: "Ошибка AUTH_INVALID."
+                action: "Проверьте ключ, подпись, время и nonce."
+    Error403:
+      description: "ACCESS_DENIED"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["ACCESS_DENIED"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            ACCESS_DENIED:
+              value:
+                code: "ACCESS_DENIED"
+                message: "Ошибка ACCESS_DENIED."
+                action: "Проверьте сетевой доступ и разрешения операции."
+    Error404:
+      description: "NOT_FOUND"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["NOT_FOUND"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            NOT_FOUND:
+              value:
+                code: "NOT_FOUND"
+                message: "Объект не найден."
+                action: "Проверьте идентификатор и область доступа."
+    Error409createReturn:
+      description: "KEY_REUSED, OPERATION_PENDING, RETURN_ALREADY_COMPLETED"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            oneOf: [{"type":"object","additionalProperties":false,"required":["code","message","action"],"properties":{"code":{"type":"string","enum":["KEY_REUSED"]},"message":{"type":"string","minLength":1},"action":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["code","message","action","return_id"],"properties":{"code":{"type":"string","enum":["OPERATION_PENDING"]},"message":{"type":"string","minLength":1},"action":{"type":"string","minLength":1},"return_id":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["code","message","action","return_id"],"properties":{"code":{"type":"string","enum":["RETURN_ALREADY_COMPLETED"]},"message":{"type":"string","minLength":1},"action":{"type":"string","minLength":1},"return_id":{"type":"string","minLength":1}}}]
+          examples:
+            KEY_REUSED:
+              value:
+                code: "KEY_REUSED"
+                message: "Ошибка KEY_REUSED."
+                action: "Используйте прежнее тело или новый ключ для новой команды."
+            OPERATION_PENDING:
+              value:
+                code: "OPERATION_PENDING"
+                message: "Ошибка OPERATION_PENDING."
+                action: "Читайте существующий возврат."
+                return_id: "ret_demo"
+            RETURN_ALREADY_COMPLETED:
+              value:
+                code: "RETURN_ALREADY_COMPLETED"
+                message: "Ошибка RETURN_ALREADY_COMPLETED."
+                action: "Читайте итог существующего возврата."
+                return_id: "ret_demo"
+    Error429:
+      description: "RATE_LIMITED"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+        Retry-After:
+          description: "Минимальная пауза перед повтором, в секундах."
+          schema:
+            type: "integer"
+            minimum: 1
+          required: true
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["RATE_LIMITED"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            RATE_LIMITED:
+              value:
+                code: "RATE_LIMITED"
+                message: "Ошибка RATE_LIMITED."
+                action: "Повторите после Retry-After."
+    Error500:
+      description: "INTERNAL_ERROR"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["INTERNAL_ERROR"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            INTERNAL_ERROR:
+              value:
+                code: "INTERNAL_ERROR"
+                message: "Ошибка INTERNAL_ERROR."
+                action: "Исход неизвестен. Повторите POST с тем же ключом или повторите GET."
+    Error502:
+      description: "SHIPMENT_LOOKUP_UNAVAILABLE"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["SHIPMENT_LOOKUP_UNAVAILABLE"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            SHIPMENT_LOOKUP_UNAVAILABLE:
+              value:
+                code: "SHIPMENT_LOOKUP_UNAVAILABLE"
+                message: "Ошибка SHIPMENT_LOOKUP_UNAVAILABLE."
+                action: "Вызов реестра завершился сбоем. Повторите с тем же ключом после паузы."
+    Error503:
+      description: "SHIPMENT_CIRCUIT_OPEN"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+        Retry-After:
+          description: "Минимальная пауза перед повтором, в секундах."
+          schema:
+            type: "integer"
+            minimum: 1
+          required: true
+      content:
+        application/json:
+          schema:
+            type: "object"
+            additionalProperties: false
+            required: ["code","message","action"]
+            properties:
+              code:
+                type: "string"
+                enum: ["SHIPMENT_CIRCUIT_OPEN"]
+              message:
+                type: "string"
+                minLength: 1
+              action:
+                type: "string"
+                minLength: 1
+          examples:
+            SHIPMENT_CIRCUIT_OPEN:
+              value:
+                code: "SHIPMENT_CIRCUIT_OPEN"
+                message: "Ошибка SHIPMENT_CIRCUIT_OPEN."
+                action: "Реестр временно не вызывается. Повторите после Retry-After с тем же ключом."
+    Error409requestCancellation:
+      description: "KEY_REUSED, INVALID_STATE, TOO_LATE_TO_CANCEL"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            oneOf: [{"type":"object","additionalProperties":false,"required":["code","message","action"],"properties":{"code":{"type":"string","enum":["KEY_REUSED"]},"message":{"type":"string","minLength":1},"action":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["code","message","action"],"properties":{"code":{"type":"string","enum":["INVALID_STATE"]},"message":{"type":"string","minLength":1},"action":{"type":"string","minLength":1}}},{"type":"object","additionalProperties":false,"required":["code","message","action"],"properties":{"code":{"type":"string","enum":["TOO_LATE_TO_CANCEL"]},"message":{"type":"string","minLength":1},"action":{"type":"string","minLength":1}}}]
+          examples:
+            KEY_REUSED:
+              value:
+                code: "KEY_REUSED"
+                message: "Ошибка KEY_REUSED."
+                action: "Используйте прежнее тело или новый ключ для новой команды."
+            INVALID_STATE:
+              value:
+                code: "INVALID_STATE"
+                message: "Ошибка INVALID_STATE."
+                action: "Читайте состояние. Запросить отмену можно в AwaitAccept."
+            TOO_LATE_TO_CANCEL:
+              value:
+                code: "TOO_LATE_TO_CANCEL"
+                message: "Ошибка TOO_LATE_TO_CANCEL."
+                action: "Приём уже подтверждён. Обратитесь в поддержку для урегулирования."
