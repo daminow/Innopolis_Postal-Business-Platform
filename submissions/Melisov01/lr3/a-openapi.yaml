@@ -81,6 +81,13 @@ paths:
         допускается одна незакрытая заявка (`409 RETURN_ALREADY_EXISTS`). Он защищает и после
         истечения ключа, и при оформлении через другой канал (веб-кабинет).
 
+        **Лимит субаккаунта.** Цена при приёме ещё неизвестна (её получает фоновый обработчик),
+        поэтому при приёме проверяется только, что лимит не исчерпан уже сейчас: сумма удержаний
+        субаккаунта меньше лимита. Иначе `403 SUBACCOUNT_LIMIT_EXCEEDED`. Основная проверка — в момент
+        удержания, в одной транзакции с записью удержания: «удержано + новая цена ≤ лимит».
+        Если нет, заявка переходит в `rejected` с `rejection.code = SUBACCOUNT_LIMIT_EXCEEDED`,
+        деньги не удерживаются. Так серия быстрых запросов не обходит лимит.
+
         Ответы `503` (`CIRCUIT_OPEN`, `DEPENDENCY_UNAVAILABLE`) и `429` ключ не расходуют:
         результат не сохраняется, и повтор с тем же ключом выполняется заново.
       parameters:
@@ -412,7 +419,8 @@ components:
     Forbidden:
       description: |
         `SCOPE_MISSING` — у токена нет нужной области действия (например, `returns:write`).
-        `SUBACCOUNT_LIMIT_EXCEEDED` — исчерпан лимит субаккаунта на сумму удержаний (атрибутное правило).
+        `SUBACCOUNT_LIMIT_EXCEEDED` — лимит субаккаунта на сумму удержаний уже исчерпан (атрибутное правило).
+        Превышение, которое видно только с ценой, даёт не `403`, а `rejected` (см. `createReturn`).
         Повтор без изменения прав бесполезен.
       content:
         application/json:
@@ -545,7 +553,7 @@ components:
           properties:
             code:
               type: string
-              description: "Например `RETURN_PERIOD_EXPIRED`, `INSUFFICIENT_FUNDS`"
+              description: "Например `RETURN_PERIOD_EXPIRED`, `INSUFFICIENT_FUNDS`, `SUBACCOUNT_LIMIT_EXCEEDED`"
             message: { type: string }
         reconciling:
           type: boolean
