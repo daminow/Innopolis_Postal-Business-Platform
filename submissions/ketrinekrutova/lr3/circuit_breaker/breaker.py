@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+from collections import deque
 from enum import Enum
 from time import monotonic
 
@@ -37,17 +38,34 @@ class CircuitOpen(Exception):
 
 class CircuitBreaker:
     def __init__(
-        self, *, threshold=3, pause=5, max_pause=30, timeout=2, clock=monotonic
+        self,
+        *,
+        window=30,
+        failure_threshold=0.5,
+        min_calls=3,
+        pause=5,
+        max_pause=30,
+        timeout=2,
+        clock=monotonic,
     ):
-        if threshold < 1 or not 0 < timeout <= pause <= max_pause:
+        if (
+            not 0 < window < math.inf
+            or not 0 < failure_threshold <= 1
+            or type(min_calls) is not int
+            or min_calls < 1
+            or not 0 < timeout <= pause <= max_pause
+        ):
             raise ValueError("Invalid circuit breaker configuration")
         self.state = State.CLOSED
         self._clock = clock
-        self._threshold = threshold
+        self._window = window
+        self._failure_threshold = failure_threshold
+        self._min_calls = min_calls
         self._base_pause = self._pause = pause
         self._max_pause = max_pause
         self._timeout = timeout
         self._until = 0
+        self._outcomes = deque()
         self._failures = 0
         self._generation = 0
 
@@ -57,13 +75,32 @@ class CircuitBreaker:
         self._until = self._clock() + self._pause
         self.state = State.OPEN
         self._generation += 1
-
-    def _close(self, probe):
+        self._outcomes.clear()
         self._failures = 0
+
+    def _record_outcome(self, *, failed, probe, generation):
+        if generation != self._generation:
+            return
         if probe:
-            self.state = State.CLOSED
-            self._pause = self._base_pause
-            self._generation += 1
+            if failed:
+                self._open(failed_probe=True)
+            else:
+                self.state = State.CLOSED
+                self._pause = self._base_pause
+                self._generation += 1
+            return
+
+        finished_at = self._clock()
+        cutoff = finished_at - self._window
+        while self._outcomes and self._outcomes[0][0] <= cutoff:
+            _, expired_failure = self._outcomes.popleft()
+            self._failures -= expired_failure
+
+        self._outcomes.append((finished_at, failed))
+        self._failures += failed
+        calls = len(self._outcomes)
+        if calls >= self._min_calls and self._failures / calls >= self._failure_threshold:
+            self._open(failed_probe=False)
 
     async def call(self, operation, *args):
         now = self._clock()
@@ -84,20 +121,16 @@ class CircuitBreaker:
             if self._clock() - now >= self._timeout:
                 raise TimeoutError
         except RequestRejected:
-            if generation == self._generation:
-                self._close(probe)
+            if probe:
+                self._record_outcome(failed=False, probe=probe, generation=generation)
             raise
         except (UpstreamUnavailable, ConnectionError, TimeoutError) as error:
-            if generation == self._generation:
-                self._failures += 1
-                if probe or self._failures >= self._threshold:
-                    self._open(probe)
+            self._record_outcome(failed=True, probe=probe, generation=generation)
             raise UpstreamUnavailable() from error
         except BaseException:
             if probe:
-                self._open(False)
+                self._open(failed_probe=False)
             raise
         else:
-            if generation == self._generation:
-                self._close(probe)
+            self._record_outcome(failed=False, probe=probe, generation=generation)
             return result
