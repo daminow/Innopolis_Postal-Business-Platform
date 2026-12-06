@@ -1,0 +1,418 @@
+openapi: 3.0.3
+info:
+  title: Управление возвратами
+  version: 1.0.0
+  description: Учебный контракт. Версия в пути. Необязательные поля добавляются в 1.0, изменение смысла
+    или обязательности требует новой версии.
+paths:
+  /1.0/returns:
+    post:
+      summary: Оформить возврат отправления
+      operationId: createReturn
+      tags:
+      - returns
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: UUID одной попытки оформления с точки зрения клиента. Сохраняйте при сетевых повторах.
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReturnRequest'
+      responses:
+        '201':
+          description: 'Сделано. Возврат оформлен: стоимость рассчитана, удержана с баланса, ШПИ возврата
+            присвоен. Состояние -- ISSUED.
+
+            '
+          headers:
+            Location:
+              description: 'Ссылка для проверки: /1.0/returns?returnId={returnId}'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Return'
+        '202':
+          description: Заявка ISSUING сохранена. Оформление продолжает воркер. При истечении двух часов
+            (допущение) возвращает заявку в DRAFT и снимает удержание, если оно было.
+          headers:
+            Location:
+              description: 'Ссылка для проверки: /1.0/returns?returnId={returnId}'
+              schema:
+                type: string
+            Retry-After:
+              description: Через сколько секунд опрашивать статус
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Return'
+        '400':
+          description: 'Неверный запрос: нет обязательного поля, неверный формат ШПИ, неизвестный код
+            причины, нет заголовка Idempotency-Key.
+
+            '
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Нет токена доступа или токен истёк.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'Токен не даёт права оформлять возвраты по указанному договору.
+
+            '
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'Отправление с таким ШПИ не найдено среди отправлений клиента (в том числе если
+            оно принадлежит другому клиенту).
+
+            '
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'Конфликт с текущим состоянием: по отправлению уже есть активный возврат (RETURN_ALREADY_EXISTS)
+            или запрос с этим ключом ещё выполняется (IDEMPOTENCY_KEY_IN_PROGRESS).
+
+            '
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: 'Запрос корректен по формату, но нарушает бизнес-правило: отправление нельзя вернуть
+            (SHIPMENT_NOT_RETURNABLE), недостаточно средств (INSUFFICIENT_FUNDS), тот же ключ с другим
+            телом (IDEMPOTENCY_KEY_REUSED).
+
+            '
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Превышен предел запросов. Повторить после Retry-After.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Внутренняя ошибка. Повтор с тем же ключом безопасен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'SHIPMENT_CHECK_UNAVAILABLE: до записи заявки не удалось проверить исходное отправление.'
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: По ключу определяем клиента и субаккаунт. Договор, исходный ШПИ и право на расход проверяем
+        в их области. Лимит резервируем атомарно. Один активный возврат на исходное отправление. Ключ
+        повтора привязан к субъекту, операции и нормализованному телу. Регистрируем его вместе с заявкой
+        и задачей в одной транзакции. Повтор возвращает сохранённый ответ. Срок хранения 24 часа (допущение).
+    get:
+      summary: Получить перечень или найти заявку по returnId
+      operationId: listReturns
+      description: Сначала фильтр client_id из ключа и разрешённые субаккаунты, затем returnId и постраничная
+        выдача. Чужой ID даёт пустой перечень. Чтение без побочных эффектов, тело и ключ повтора не нужны.
+        Курсор привязан к субъекту и фильтру. Порядок по createdAt, returnId.
+      parameters:
+      - name: returnId
+        in: query
+        required: false
+        schema: &id001
+          type: string
+          format: uuid
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: До 50 записей (учебный размер страницы). Следующая страница по nextCursor.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReturnPage'
+        '400':
+          description: Неверный формат параметра.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Нет токена доступа или токен истёк.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Роли запрещена операция.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Превышен предел запросов. Повторить после Retry-After.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Внутренняя ошибка. Повтор с тем же ключом безопасен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /1.0/returns/{returnId}/cancel:
+    post:
+      summary: Отменить до физического приёма
+      operationId: cancelReturn
+      description: Без тела. Выбираем запись по returnId, client_id из ключа и разрешённому субаккаунту.
+        Отмена DRAFT, ISSUING, ISSUED. Для ISSUED нужно подтверждение сети, что отмена ещё допустима.
+        Переход атомарный, одна задача снятия удержания на заявку. Повтор для CANCELLED возвращает 200.
+      parameters:
+      - name: returnId
+        in: path
+        required: true
+        schema: *id001
+      responses:
+        '200':
+          description: Состояние CANCELLED. Снятие удержания может завершиться позже.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Return'
+        '400':
+          description: Неверный формат параметра.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Нет токена доступа или токен истёк.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Роли запрещена операция.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Нет заявки в разрешённой области.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'RETURN_LOCKED: приём подтверждён либо заявка уже закрыта с другим исходом.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Превышен предел запросов. Повторить после Retry-After.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Внутренняя ошибка. Повтор с тем же ключом безопасен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'TRACKING_UNAVAILABLE или CIRCUIT_OPEN: для ISSUED не удалось подтвердить возможность
+            отмены. Повторить после Retry-After.'
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  schemas:
+    CreateReturnRequest:
+      type: object
+      required:
+      - contractNumber
+      - originalBarcode
+      - reasonCode
+      properties:
+        contractNumber:
+          type: string
+          description: Номер договора клиента, от имени которого оформляется возврат.
+        originalBarcode:
+          type: string
+          pattern: ^([0-9]{14}|[A-Z]{2}[0-9]{9}[A-Z]{2})$
+          description: ШПИ исходного (прямого) отправления -- 14 цифр(«Почта России») или 13 символов(международный).
+        reasonCode:
+          type: string
+          description: Код причины возврата из справочника причин.
+          enum:
+          - REFUSED
+          - UNCLAIMED
+          - OTHER
+        comment:
+          type: string
+          maxLength: 500
+          description: Комментарий клиента к причине (необязательно).
+        declaredWeightGrams:
+          type: integer
+          minimum: 1
+          description: Заявленный вес в граммах; если не указан -- берётся вес исходного отправления.
+    Return:
+      type: object
+      required:
+      - returnId
+      - status
+      - originalBarcode
+      - createdAt
+      properties:
+        returnId:
+          type: string
+          format: uuid
+          description: Идентификатор заявки на возврат -- для всех дальнейших операций.
+        status:
+          $ref: '#/components/schemas/ReturnStatus'
+        originalBarcode:
+          type: string
+          description: ШПИ исходного отправления
+        returnBarcode:
+          type: string
+          nullable: true
+          description: ШПИ возвратного отправления; null, пока возврат не оформлен.
+        reasonCode:
+          type: string
+        holdAmountKopecks:
+          type: integer
+          nullable: true
+          description: Удержанная стоимость пересылки в копейках; null, пока удержания нет.
+        currency:
+          type: string
+          example: RUB
+        createdAt:
+          type: string
+          format: date-time
+        dataAsOf:
+          type: string
+          format: date-time
+          description: Время последней подтверждённой проверки статуса.
+        trackingCode:
+          type: string
+          enum:
+          - CURRENT
+          - TRACKING_UNAVAILABLE
+          - CIRCUIT_OPEN
+          - NOT_CHECKED
+    ReturnStatus:
+      type: string
+      description: 'Состояние заявки по модели З-6. Список может расширяться: клиент обязан корректно
+        обрабатывать незнакомые значения.
+
+        '
+      enum:
+      - DRAFT
+      - ISSUING
+      - ISSUED
+      - ACCEPTED
+      - DELAYED
+      - COMPLETED
+      - CANCELLED
+      - NOT_ACCEPTED
+      - CLOSED_UNDELIVERED
+    Error:
+      type: object
+      required:
+      - code
+      - message
+      - requestId
+      properties:
+        code:
+          type: string
+          description: машиночитаемый код -- часть контракта
+        message:
+          type: string
+          description: для человека -- не часть контракта
+        requestId:
+          type: string
+          description: Передать поддержке при обращении.
+        details:
+          type: array
+          description: Уточнения -- какое поле и почему (для 400 и 422).
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              code:
+                type: string
+        relatedReturnId:
+          type: string
+          format: uuid
+          description: Для RETURN_ALREADY_EXISTS -- идентификатор уже существующего возврата.
+    ReturnPage:
+      type: object
+      required:
+      - items
+      - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Return'
+        nextCursor:
+          type: string
+          nullable: true
+  securitySchemes:
+    accessKey:
+      type: http
+      scheme: bearer
+      description: Персональный ключ субъекта для API. Передаётся только по HTTPS.
+servers:
+- url: https://returns.example.invalid
+  description: Учебный адрес. Адрес среды выдаётся при подключении.
+security:
+- accessKey: []
