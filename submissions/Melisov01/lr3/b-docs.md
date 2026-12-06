@@ -119,7 +119,7 @@ Content-Type: application/json
 { "comment": "Клиент забрал отправление сам" }
 ```
 
-Ответ `202` с `status: "closing"`. Исход определяет почтовая система: если отправление уже приняли, возврат станет `accepted_settlement_open`, и закрыть его нельзя. Если приём исключён, возврат пройдёт `releasing → closed_without_acceptance`, и удержание освободится. Повторный запрос на закрытие безопасен: он вернёт текущее состояние.
+Закрыть можно в `awaiting_acceptance`, а также пока оформление не дошло до регистрации: в `queued` возврат сразу станет `closed_without_acceptance`, в `holding` придёт `closeRequested: true`, и удержание освободится, как только станет известен его исход. В `registering` закрыть нельзя (`409`): команда регистрации уже ушла. Для `awaiting_acceptance` — ответ `202` с `status: "closing"`. Исход определяет почтовая система: если отправление уже приняли, возврат станет `accepted_settlement_open`, и закрыть его нельзя. Если приём исключён, возврат пройдёт `releasing → closed_without_acceptance`, и удержание освободится. Повторный запрос на закрытие безопасен: он вернёт текущее состояние.
 
 ```http
 GET /v1/returns?status=awaiting_acceptance,closing&updatedFrom=2026-11-26T09:00:00Z&limit=50 HTTP/1.1
@@ -162,7 +162,7 @@ Authorization: Bearer eyJhbGciOi...
 | 404 | `SOURCE_SHIPMENT_NOT_FOUND` | У вашей организации нет такого исходного отправления | Проверить ШПИ и то, что отправление оформлено от **вашей** организации или субаккаунта. |
 | 404 | `RETURN_NOT_FOUND` | Нет такого возврата среди ваших | Проверить `returnId`. |
 | 409 | `RETURN_ALREADY_EXISTS` | По отправлению уже есть незакрытый возврат | Использовать `details.existingReturnId`. Новую заявку не создавать. |
-| 409 | `INVALID_STATE` | Закрытие невозможно в текущем состоянии (`details.currentStatus`) | Из `queued`, `holding`, `registering` повторить, когда станет `awaiting_acceptance`. Из `accepted_settlement_open` и конечных состояний не повторять. |
+| 409 | `INVALID_STATE` | Закрытие невозможно в текущем состоянии (`details.currentStatus`) | Из `registering` повторить, когда станет `awaiting_acceptance`. Из `accepted_settlement_open` и конечных состояний не повторять. |
 | 409 | `IDEMPOTENCY_IN_PROGRESS` | Первый запрос с этим ключом ещё выполняется | Повторить **тот же** запрос через `Retry-After` с |
 | 422 | `RETURN_NOT_ALLOWED` | Отправление нельзя вернуть: срок истёк или состояние не допускает (`details.reason`) | Не повторять |
 | 422 | `IDEMPOTENCY_KEY_REUSED` | Ключ уже использован с другим телом | Ошибка в вашей программе: на новый возврат нужен новый ключ |
