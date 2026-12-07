@@ -140,7 +140,7 @@ paths:
     get:
       summary: Получить перечень или найти заявку по returnId
       operationId: listReturns
-      description: Сначала фильтр client_id из ключа и разрешённые субаккаунты, затем returnId и постраничная
+      description: Сначала область по client_id из ключа. Оператору добавляем sub_account_id, интеграции -- created_by из ключа. Только затем returnId и постраничная
         выдача. Чужой ID даёт пустой перечень. Чтение без побочных эффектов, тело и ключ повтора не нужны.
         Курсор привязан к субъекту и фильтру. Порядок по createdAt, returnId.
       parameters:
@@ -200,7 +200,7 @@ paths:
     post:
       summary: Отменить до физического приёма
       operationId: cancelReturn
-      description: Без тела. Выбираем запись по returnId, client_id из ключа и разрешённому субаккаунту.
+      description: Без тела. Выбираем запись по returnId в области клиента из ключа. Для оператора проверяем sub_account_id, для интеграции -- created_by.
         Отмена DRAFT, ISSUING, ISSUED. Для ISSUED нужно подтверждение сети, что отмена ещё допустима.
         Переход атомарный, одна задача снятия удержания на заявку. Повтор для CANCELLED возвращает 200.
       parameters:
@@ -392,7 +392,7 @@ components:
         relatedReturnId:
           type: string
           format: uuid
-          description: Для RETURN_ALREADY_EXISTS -- идентификатор уже существующего возврата.
+          description: Для RETURN_ALREADY_EXISTS поле возвращается только при праве читать активную заявку. Для скрытой заявки поле отсутствует.
     ReturnPage:
       type: object
       required:
