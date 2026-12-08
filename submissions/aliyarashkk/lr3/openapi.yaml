@@ -1,0 +1,449 @@
+openapi: 3.0.3
+info:
+  title: Управление возвратами
+  version: 1.0.0
+  description: Учебный публичный контракт по ЛР-2 и З-10–З-13. Версия 1.x принимает совместимые добавления необязательных
+    полей. Переименование, удаление либо смена типа требуют нового версионированного префикса /v2 и параллельного
+    сопровождения этой версии.
+servers:
+- url: https://returns.example.invalid
+  description: Пример. Рабочий HTTPS-адрес выдаётся при подключении.
+security:
+- applicationToken: []
+  subjectKey: []
+paths:
+  /return-jobs:
+    post:
+      operationId: createReturnJob
+      summary: Принять список прямых отправлений
+      description: Требуется returns:submit. API берёт contract_id, branch_id и subject_id из проверенной привязки
+        учётной записи, сохраняет их вместе с заданием и не принимает их из тела. Воркер выбирает каждый ШПИ среди
+        отправлений этого договора и филиала, затем повторно проверяет актуальное право и лимит перед резервом.
+        Для недоступного ШПИ строка возвращает SHIPMENT_NOT_AVAILABLE без раскрытия владельца. Один ключ UUID
+        в области (contract_id, branch_id, subject_id, операция) связан с хешем JSON после канонизации, порядок
+        элементов массива сохраняется. Повтор с тем же телом и действующими правами возвращает исходные 202, jobId
+        и Location. Другое тело даёт 409. Хранение — пока задание активно и 48 ч после завершения.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateJob'
+            example:
+              barcodes:
+              - '12345678901234'
+              - '1234567890123'
+      responses:
+        '202':
+          description: Задание сохранено. Резерв и ярлык проверяются отдельно.
+          headers:
+            Location:
+              description: Путь GET для чтения задания на том же сервере.
+              schema:
+                type: string
+                example: /return-jobs/J42
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+              example:
+                jobId: J42
+                status: queued
+        '400':
+          $ref: '#/components/responses/BadCreate'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/Throttle'
+        '409':
+          $ref: '#/components/responses/ConflictKey'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '503':
+          $ref: '#/components/responses/IntakeUnavailable'
+  /return-jobs/{jobId}:
+    get:
+      operationId: getReturnJob
+      summary: Прочитать прогресс и построчный результат
+      description: Требуется returns:job:read. API читает по jobId в пределах contract_id и branch_id из учётной
+        записи. Одинаковый 404 для отсутствующего и чужого пакета. GET не меняет состояние и не обращается к сервису
+        регистрации. Повторное чтение может показать новый прогресс.
+      parameters:
+      - name: jobId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]*$
+      responses:
+        '200':
+          description: Сохранённый снимок задания, в том числе частичный результат.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobReport'
+              example:
+                jobId: J42
+                status: completed
+                rows:
+                - line: 1
+                  outcome: processed
+                  returnId: R42
+                - line: 2
+                  outcome: needs_intervention
+                  issue:
+                    code: INVALID_BARCODE
+                    message: ШПИ должен содержать 14 цифр
+        '400':
+          $ref: '#/components/responses/BadId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/Throttle'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/StatusUnavailable'
+  /returns/{returnId}/cancellation:
+    put:
+      operationId: cancelReturn
+      summary: Записать намерение отменить возврат
+      description: 'Требуется returns:cancel. API выбирает возврат одновременно по returnId, contract_id и branch_id,
+        а затем проверяет версию и состояние в той же транзакции. Клиент не передаёт тело. Команда фиксируется
+        один раз на возврат, повтор не создаёт вторую запись или проводку. Ответ отражает текущее состояние: 202
+        для Closing, 200 для Closed, 409 для Accepted или Settled. 202 при уже начатом Closing означает, что продолжается
+        проверка факта приёма и резерва. Подтверждённый физический приём имеет приоритет перед отменой.'
+      parameters:
+      - name: returnId
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[A-Za-z0-9][A-Za-z0-9_-]*$
+      responses:
+        '202':
+          description: Запрос учтён, закрытие проверяется.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Closing'
+              example:
+                returnId: R42
+                state: Closing
+        '200':
+          description: Возврат уже закрыт без приёма.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Closed'
+              example:
+                returnId: R42
+                state: Closed
+        '400':
+          $ref: '#/components/responses/BadId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/Throttle'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/AcceptedConflict'
+        '503':
+          $ref: '#/components/responses/CancellationUnavailable'
+components:
+  securitySchemes:
+    applicationToken:
+      type: http
+      scheme: bearer
+      description: Токен подключённого приложения.
+    subjectKey:
+      type: apiKey
+      in: header
+      name: X-User-Authorization
+      description: Ключ действующего субъекта, связанного с договором и филиалом.
+  responses:
+    BadCreate:
+      description: Тело или заголовок Idempotency-Key не соответствует контракту.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: INVALID_REQUEST
+            message: Тело или заголовок Idempotency-Key не соответствует контракту.
+    BadId:
+      description: Идентификатор имеет неверный формат.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: INVALID_ID
+            message: Идентификатор имеет неверный формат.
+    Unauthorized:
+      description: Нужны действующие токен приложения и ключ субъекта.
+      headers:
+        WWW-Authenticate:
+          description: Схема доступа.
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: INVALID_CREDENTIALS
+            message: Нужны действующие токен приложения и ключ субъекта.
+    Forbidden:
+      description: У субъекта нет полномочия на операцию.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: ACCESS_DENIED
+            message: У субъекта нет полномочия на операцию.
+    NotFound:
+      description: Объект не найден в доступной области.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: NOT_FOUND
+            message: Объект не найден в доступной области.
+    ConflictKey:
+      description: С этим ключом уже связан другой список.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: KEY_BODY_MISMATCH
+            message: С этим ключом уже связан другой список.
+    AcceptedConflict:
+      description: Физический приём подтверждён.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: ALREADY_ACCEPTED
+            message: Физический приём подтверждён.
+    TooLarge:
+      description: Учебный предел — 300 строк.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: BATCH_TOO_LARGE
+            message: Учебный предел — 300 строк.
+    Throttle:
+      description: Превышено число запросов.
+      headers:
+        Retry-After: &id001
+          description: Секунды до следующей попытки.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: RATE_LIMITED
+            message: Превышено число запросов.
+    IntakeUnavailable:
+      description: Не удалось подтвердить сохранение задания.
+      headers:
+        Retry-After: *id001
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: INTAKE_UNAVAILABLE
+            message: Не удалось подтвердить сохранение задания.
+    StatusUnavailable:
+      description: Чтение сохранённого статуса временно недоступно.
+      headers:
+        Retry-After: *id001
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: STATUS_UNAVAILABLE
+            message: Чтение сохранённого статуса временно недоступно.
+    CancellationUnavailable:
+      description: Не удалось подтвердить сохранение отмены.
+      headers:
+        Retry-After: *id001
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: CANCELLATION_UNAVAILABLE
+            message: Не удалось подтвердить сохранение отмены.
+  schemas:
+    Error:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+          description: Стабильный машиночитаемый код.
+        message:
+          type: string
+          description: Пояснение для человека. Текст может меняться.
+    CreateJob:
+      type: object
+      required:
+      - barcodes
+      properties:
+        barcodes:
+          type: array
+          minItems: 1
+          maxItems: 300
+          items:
+            type: string
+          description: Формат каждого ШПИ проверяется воркером по строкам.
+      additionalProperties: false
+    JobAccepted:
+      type: object
+      required:
+      - jobId
+      - status
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum:
+          - queued
+    JobReport:
+      type: object
+      required:
+      - jobId
+      - status
+      - rows
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+          - completed
+          - needs_review
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/Row'
+          maxItems: 300
+    Row:
+      type: object
+      required:
+      - line
+      - outcome
+      properties:
+        line:
+          type: integer
+          minimum: 1
+        outcome:
+          type: string
+          enum:
+          - pending
+          - deferred
+          - processed
+          - rejected
+          - needs_intervention
+        returnId:
+          type: string
+          description: Идентификатор связанного возврата, если уже присвоен.
+        returnState:
+          type: string
+          enum:
+          - Pending
+          - Ready
+          - Closing
+          - Closed
+          - Accepted
+          - Settled
+          description: Текущее состояние возврата, если он связан со строкой.
+        issue:
+          $ref: '#/components/schemas/RowIssue'
+    RowIssue:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          type: string
+          enum:
+          - INVALID_BARCODE
+          - SHIPMENT_NOT_AVAILABLE
+          - NOT_ELIGIBLE
+          - LIMIT_EXCEEDED
+          - PERMISSION_REVOKED
+          - PRICE_UNAVAILABLE
+          - BILLING_UNAVAILABLE
+          - REGISTRATION_CIRCUIT_OPEN
+          - REGISTRATION_UNAVAILABLE
+          - REGISTRATION_TIMEOUT
+          - MANUAL_REVIEW
+        message:
+          type: string
+        retryAfterSeconds:
+          type: integer
+          minimum: 1
+          description: Ориентир до следующей попытки воркера. Клиент продолжает GET.
+    Closing:
+      type: object
+      required:
+      - returnId
+      - state
+      properties:
+        returnId:
+          type: string
+        state:
+          type: string
+          enum:
+          - Closing
+    Closed:
+      type: object
+      required:
+      - returnId
+      - state
+      properties:
+        returnId:
+          type: string
+        state:
+          type: string
+          enum:
+          - Closed
